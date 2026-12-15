@@ -9,6 +9,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.Constraints
+import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -16,7 +17,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import org.json.JSONArray
 import org.json.JSONObject
@@ -141,9 +142,9 @@ class AgentTaskStore(private val context: Context) {
 class AgentWorker(
     private val appContext: Context,
     params: WorkerParameters
-) : Worker(appContext, params) {
+) : CoroutineWorker(appContext, params) {
 
-    override fun doWork(): Result {
+    override suspend fun doWork(): Result {
         val id = inputData.getString(KEY_TASK_ID) ?: return Result.failure()
         val store = AgentTaskStore(appContext)
         val task = store.all().firstOrNull { it.id == id } ?: return Result.failure()
@@ -155,15 +156,13 @@ class AgentWorker(
                 "Connect an AI provider in Vovatrix before running background tasks."
             }
             val output = StringBuilder()
-            runBlocking {
-                AssistantClient.stream(
-                    settings,
-                    listOf(ChatMessage(role = "user", text = task.prompt)),
-                    MemoryStore(appContext).promptContext()
-                ).collect { piece ->
-                    if (output.length < MAX_OUTPUT_CHARS) {
-                        output.append(piece.take(MAX_OUTPUT_CHARS - output.length))
-                    }
+            AssistantClient.stream(
+                settings,
+                listOf(ChatMessage(role = "user", text = task.prompt)),
+                MemoryStore(appContext).promptContext()
+            ).collect { piece ->
+                if (output.length < MAX_OUTPUT_CHARS) {
+                    output.append(piece.take(MAX_OUTPUT_CHARS - output.length))
                 }
             }
             val result = output.toString().trim()
@@ -171,6 +170,9 @@ class AgentWorker(
             store.update(id, "completed", result)
             notifyFinished(id, task.prompt, "Your background task is ready.")
             Result.success()
+        } catch (cancelled: CancellationException) {
+            store.update(id, "cancelled")
+            throw cancelled
         } catch (error: Exception) {
             val message = error.message ?: "Background task failed."
             store.update(id, "failed", message.take(MAX_OUTPUT_CHARS))

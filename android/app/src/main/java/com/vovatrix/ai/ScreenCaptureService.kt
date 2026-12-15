@@ -46,6 +46,10 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopCapture()
+            return START_NOT_STICKY
+        }
         if (intent == null) {
             stopSelf()
             return START_NOT_STICKY
@@ -82,11 +86,18 @@ class ScreenCaptureService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val stop = PendingIntent.getService(
+            this,
+            712,
+            Intent(this, ScreenCaptureService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle("Vovatrix screen capture")
-            .setContentText("Capturing one frame after your approval. Stop from this notification.")
+            .setContentText("Capturing one frame after your approval.")
             .setContentIntent(open)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
@@ -233,6 +244,7 @@ class ScreenCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_STOP = "com.vovatrix.ai.action.STOP_SCREEN_CAPTURE"
         const val ACTION_CAPTURE_READY = "com.vovatrix.ai.action.SCREEN_CAPTURE_READY"
         const val ACTION_CAPTURE_FAILED = "com.vovatrix.ai.action.SCREEN_CAPTURE_FAILED"
         const val EXTRA_RESULT_CODE = "result_code"
