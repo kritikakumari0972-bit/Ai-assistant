@@ -78,6 +78,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.vovatrix.ai.data.AiSettings
+import com.vovatrix.ai.data.AgentTask
+import com.vovatrix.ai.data.AgentTaskStore
 import com.vovatrix.ai.data.AssistantClient
 import com.vovatrix.ai.data.AttachmentStore
 import com.vovatrix.ai.data.ChatMessage
@@ -167,6 +169,7 @@ private fun VovatrixApp() {
     val chatStorage = remember { ChatStorage(context) }
     val memoryStore = remember { MemoryStore(context) }
     val reminderStore = remember { ReminderStore(context) }
+    val agentStore = remember { AgentTaskStore(context) }
     val attachmentStore = remember { AttachmentStore(context) }
 
     var settings by remember { mutableStateOf(settingsStore.load()) }
@@ -175,6 +178,7 @@ private fun VovatrixApp() {
     }
     var memoryFacts by remember { mutableStateOf(memoryStore.all()) }
     var reminders by remember { mutableStateOf(reminderStore.all()) }
+    var agentTasks by remember { mutableStateOf(agentStore.all()) }
     var draft by remember { mutableStateOf("") }
     var pendingAttachment by remember { mutableStateOf<LocalAttachment?>(null) }
     var sending by remember { mutableStateOf(false) }
@@ -182,6 +186,7 @@ private fun VovatrixApp() {
     var showSettings by remember { mutableStateOf(false) }
     var showMemory by remember { mutableStateOf(false) }
     var showReminders by remember { mutableStateOf(false) }
+    var showAgents by remember { mutableStateOf(false) }
     var showTools by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
     var ttsReady by remember { mutableStateOf(false) }
@@ -407,6 +412,19 @@ private fun VovatrixApp() {
         notice = "Floating companion stopped."
     }
 
+    fun enqueueAgent(prompt: String) {
+        try {
+            val task = agentStore.enqueue(prompt)
+            agentTasks = agentStore.all()
+            messages.add(ChatMessage("user", "/agent " + prompt))
+            messages.add(ChatMessage("assistant", "Queued background task " + task.id.take(8) + ". Open Tools → Background tasks to review its status and result."))
+            chatStorage.save(messages)
+            notice = "Background task queued. WorkManager will run it when network access is available."
+        } catch (error: Exception) {
+            notice = error.message ?: "Could not queue the background task."
+        }
+    }
+
     fun createReminder(title: String, minutes: Long) {
         try {
             val record = reminderStore.schedule(title, minutes)
@@ -486,6 +504,15 @@ private fun VovatrixApp() {
             prompt.startsWith("/search ", ignoreCase = true) -> {
                 draft = ""
                 searchAndAsk(prompt.substringAfter(' ').trim())
+            }
+            prompt.startsWith("/agent ", ignoreCase = true) -> {
+                draft = ""
+                enqueueAgent(prompt.substringAfter(' ').trim())
+            }
+            prompt.equals("/agents", ignoreCase = true) -> {
+                agentTasks = agentStore.all()
+                showAgents = true
+                draft = ""
             }
             prompt.equals("/help", ignoreCase = true) -> {
                 showTools = true
@@ -776,7 +803,25 @@ private fun VovatrixApp() {
             },
             onStartCompanion = { startFloatingCompanion() },
             onStopCompanion = { stopFloatingCompanion() },
-            onCaptureScreen = { startScreenCapture() }
+            onCaptureScreen = { startScreenCapture() },
+            onOpenAgents = {
+                agentTasks = agentStore.all()
+                showAgents = true
+            }
+        )
+    }
+
+    if (showAgents) {
+        AgentsDialog(
+            tasks = agentTasks,
+            onDismiss = { showAgents = false },
+            onQueue = { prompt -> enqueueAgent(prompt) },
+            onRefresh = { agentTasks = agentStore.all() },
+            onCancel = { id ->
+                agentStore.cancel(id)
+                agentTasks = agentStore.all()
+                notice = "Background task cancelled."
+            }
         )
     }
 }
@@ -1189,7 +1234,8 @@ private fun ToolsDialog(
     onCommand: (String) -> Unit,
     onStartCompanion: () -> Unit,
     onStopCompanion: () -> Unit,
-    onCaptureScreen: () -> Unit
+    onCaptureScreen: () -> Unit,
+    onOpenAgents: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1202,7 +1248,9 @@ private fun ToolsDialog(
                     "/remember I prefer step-by-step explanations",
                     "/forget step-by-step",
                     "/remind 15m Review my notes",
-                    "/search renewable energy"
+                    "/search renewable energy",
+                    "/agent Prepare a study plan for my next maths chapter",
+                    "/agents"
                 ).forEach { command ->
                     TextButton(
                         onClick = { onCommand(command) },
@@ -1214,6 +1262,10 @@ private fun ToolsDialog(
                     ) {
                         Text(command, color = Sky, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Start, fontSize = 11.sp)
                     }
+                }
+                Text("BACKGROUND AGENTS", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onOpenAgents) {
+                    Text("Open background tasks", color = Sky)
                 }
                 Text("ANDROID COMPANION", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 TextButton(onClick = onStartCompanion) {
@@ -1236,6 +1288,108 @@ private fun ToolsDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("Close", color = Sky) }
+        }
+    )
+}
+
+
+@Composable
+private fun AgentsDialog(
+    tasks: List<AgentTask>,
+    onDismiss: () -> Unit,
+    onQueue: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onCancel: (String) -> Unit
+) {
+    var prompt by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelBackground,
+        title = { Text("Background tasks", color = Color.White, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Text(
+                    "Queue a longer AI request and return later to read its result. Tasks require an internet connection and may be delayed by Android battery management.",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = { prompt = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Background task") },
+                    placeholder = { Text("Example: Create a revision plan for algebra") }
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            onQueue(prompt)
+                            prompt = ""
+                        },
+                        enabled = prompt.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                    ) {
+                        Text("Queue task", color = AppBackground)
+                    }
+                    TextButton(onClick = onRefresh) {
+                        Text("Refresh", color = Sky)
+                    }
+                }
+                if (tasks.isEmpty()) {
+                    Text("No background tasks yet.", color = Muted, fontSize = 12.sp)
+                }
+                tasks.forEach { task ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0C1322))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                task.status.uppercase(Locale.getDefault()),
+                                color = when (task.status) {
+                                    "completed" -> Sky
+                                    "failed" -> Color(0xFFFFA6A6)
+                                    "running" -> Violet
+                                    else -> Muted
+                                },
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            if (task.status == "queued" || task.status == "running") {
+                                TextButton(onClick = { onCancel(task.id) }) {
+                                    Text("Cancel", color = Muted, fontSize = 10.sp)
+                                }
+                            }
+                        }
+                        Text(task.prompt, color = Color.White, fontSize = 12.sp)
+                        if (task.result.isNotBlank()) {
+                            SelectionContainer {
+                                Text(
+                                    task.result,
+                                    color = Muted,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done", color = Sky) }
         }
     )
 }

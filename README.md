@@ -12,6 +12,8 @@
 - User-managed memory and deletion controls.
 - WorkManager reminders and Android notifications.
 - Wikipedia-powered research flow with source links.
+- WorkManager background-agent queue for longer single-request jobs.
+- Optional floating shortcut and user-approved screen capture.
 - Image and supported document attachments.
 - Optional tap-to-speak voice input and Android Text-to-Speech replies.
 - User-enabled floating launcher companion and one-shot, user-approved screen capture.
