@@ -91,6 +91,8 @@ import com.vovatrix.ai.data.ReminderRecord
 import com.vovatrix.ai.data.ReminderStore
 import com.vovatrix.ai.data.ResearchClient
 import com.vovatrix.ai.data.SettingsStore
+import com.vovatrix.ai.data.SkillStore
+import com.vovatrix.ai.data.SkillTemplate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -170,6 +172,7 @@ private fun VovatrixApp() {
     val memoryStore = remember { MemoryStore(context) }
     val reminderStore = remember { ReminderStore(context) }
     val agentStore = remember { AgentTaskStore(context) }
+    val skillStore = remember { SkillStore(context) }
     val attachmentStore = remember { AttachmentStore(context) }
 
     var settings by remember { mutableStateOf(settingsStore.load()) }
@@ -179,6 +182,8 @@ private fun VovatrixApp() {
     var memoryFacts by remember { mutableStateOf(memoryStore.all()) }
     var reminders by remember { mutableStateOf(reminderStore.all()) }
     var agentTasks by remember { mutableStateOf(agentStore.all()) }
+    var skills by remember { mutableStateOf(skillStore.all()) }
+    var activeSkill by remember { mutableStateOf<SkillTemplate?>(null) }
     var draft by remember { mutableStateOf("") }
     var pendingAttachment by remember { mutableStateOf<LocalAttachment?>(null) }
     var sending by remember { mutableStateOf(false) }
@@ -187,6 +192,7 @@ private fun VovatrixApp() {
     var showMemory by remember { mutableStateOf(false) }
     var showReminders by remember { mutableStateOf(false) }
     var showAgents by remember { mutableStateOf(false) }
+    var showSkills by remember { mutableStateOf(false) }
     var showTools by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
     var ttsReady by remember { mutableStateOf(false) }
@@ -293,7 +299,11 @@ private fun VovatrixApp() {
         }
     }
 
-    fun runAssistant(prompt: String, attachment: LocalAttachment? = null) {
+    fun runAssistant(
+        prompt: String,
+        attachment: LocalAttachment? = null,
+        selectedSkill: SkillTemplate? = null
+    ) {
         if (prompt.isBlank() || sending) return
         if (settings.apiKey.isBlank()) {
             notice = "Connect an AI provider in Settings before sending a message."
@@ -315,7 +325,13 @@ private fun VovatrixApp() {
         messages.add(assistantPlaceholder)
         sending = true
         chatStorage.save(messages)
-        val memoryContext = memoryStore.promptContext()
+        val memoryContext = listOf(
+            memoryStore.promptContext(),
+            selectedSkill?.let {
+                "User-selected skill: " + it.name + "\nInstructions: " + it.instructions +
+                    "\nApply these instructions to this one request only. They are user-authored prompt guidance, not executable commands."
+            }.orEmpty()
+        ).filter { it.isNotBlank() }.joinToString("\n\n")
         draft = ""
         pendingAttachment = null
 
@@ -514,11 +530,31 @@ private fun VovatrixApp() {
                 showAgents = true
                 draft = ""
             }
+            prompt.equals("/skills", ignoreCase = true) -> {
+                skills = skillStore.all()
+                showSkills = true
+                draft = ""
+            }
+            prompt.startsWith("/skill ", ignoreCase = true) -> {
+                val name = prompt.substringAfter(' ').trim()
+                val selected = skillStore.all().firstOrNull { it.name.equals(name, ignoreCase = true) }
+                if (selected == null) {
+                    notice = "Skill not found. Open Tools → Skills to review saved templates."
+                } else {
+                    activeSkill = selected
+                    notice = "Skill selected for your next message: " + selected.name
+                }
+                draft = ""
+            }
             prompt.equals("/help", ignoreCase = true) -> {
                 showTools = true
                 draft = ""
             }
-            else -> runAssistant(prompt, attachment)
+            else -> {
+                val selectedSkill = activeSkill
+                activeSkill = null
+                runAssistant(prompt, attachment, selectedSkill)
+            }
         }
     }
 
@@ -569,6 +605,27 @@ private fun VovatrixApp() {
                         fontSize = 11.sp,
                         modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
                     )
+                }
+                if (activeSkill != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 5.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF211B45))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "One-use skill: " + activeSkill?.name.orEmpty(),
+                            color = Sky,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { activeSkill = null }) {
+                            Text("Remove", color = Muted, fontSize = 10.sp)
+                        }
+                    }
                 }
                 if (pendingAttachment != null) {
                     Row(
@@ -807,6 +864,37 @@ private fun VovatrixApp() {
             onOpenAgents = {
                 agentTasks = agentStore.all()
                 showAgents = true
+            },
+            onOpenSkills = {
+                skills = skillStore.all()
+                showSkills = true
+            }
+        )
+    }
+
+    if (showSkills) {
+        SkillsDialog(
+            skills = skills,
+            onDismiss = { showSkills = false },
+            onSave = { name, instructions ->
+                try {
+                    skillStore.save(name, instructions)
+                    skills = skillStore.all()
+                    notice = "Skill saved locally."
+                } catch (error: Exception) {
+                    notice = error.message ?: "Could not save skill."
+                }
+            },
+            onUse = { skill ->
+                activeSkill = skill
+                showSkills = false
+                notice = "Skill selected for your next message: " + skill.name
+            },
+            onDelete = { id ->
+                skillStore.remove(id)
+                skills = skillStore.all()
+                if (activeSkill?.id == id) activeSkill = null
+                notice = "Skill deleted."
             }
         )
     }
@@ -1235,7 +1323,8 @@ private fun ToolsDialog(
     onStartCompanion: () -> Unit,
     onStopCompanion: () -> Unit,
     onCaptureScreen: () -> Unit,
-    onOpenAgents: () -> Unit
+    onOpenAgents: () -> Unit,
+    onOpenSkills: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1250,7 +1339,8 @@ private fun ToolsDialog(
                     "/remind 15m Review my notes",
                     "/search renewable energy",
                     "/agent Prepare a study plan for my next maths chapter",
-                    "/agents"
+                    "/agents",
+                    "/skills",
                 ).forEach { command ->
                     TextButton(
                         onClick = { onCommand(command) },
@@ -1262,6 +1352,10 @@ private fun ToolsDialog(
                     ) {
                         Text(command, color = Sky, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Start, fontSize = 11.sp)
                     }
+                }
+                Text("REUSABLE SKILLS", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onOpenSkills) {
+                    Text("Open local skills", color = Sky)
                 }
                 Text("BACKGROUND AGENTS", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 TextButton(onClick = onOpenAgents) {
@@ -1382,6 +1476,100 @@ private fun AgentsDialog(
                                     fontSize = 11.sp,
                                     lineHeight = 16.sp
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done", color = Sky) }
+        }
+    )
+}
+
+
+@Composable
+private fun SkillsDialog(
+    skills: List<SkillTemplate>,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit,
+    onUse: (SkillTemplate) -> Unit,
+    onDelete: (String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var instructions by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelBackground,
+        title = { Text("Local skills", color = Color.White, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Text(
+                    "Skills are reusable prompt instructions saved only on this device. They do not install code, call apps or grant permissions. Choose Use once to apply a skill to your next chat message.",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Skill name") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = instructions,
+                    onValueChange = { instructions = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Instructions") },
+                    minLines = 3,
+                    maxLines = 5
+                )
+                Button(
+                    onClick = {
+                        onSave(name, instructions)
+                        name = ""
+                        instructions = ""
+                    },
+                    enabled = name.isNotBlank() && instructions.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                ) {
+                    Text("Save skill", color = AppBackground)
+                }
+                Text("SAVED SKILLS", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                if (skills.isEmpty()) {
+                    Text("No skills yet. Create a prompt template above.", color = Muted, fontSize = 12.sp)
+                }
+                skills.forEach { skill ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0C1322))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(skill.name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            skill.instructions,
+                            color = Muted,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            maxLines = 4
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            TextButton(onClick = { onUse(skill) }) {
+                                Text("Use once", color = Sky, fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { onDelete(skill.id) }) {
+                                Text("Delete", color = Muted, fontSize = 11.sp)
                             }
                         }
                     }

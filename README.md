@@ -11,6 +11,7 @@
 - Conversation history stored in app-private storage.
 - User-managed memory and deletion controls.
 - WorkManager reminders and Android notifications.
+- Locally authored reusable Skills (one-use prompt templates).
 - Wikipedia-powered research flow with source links.
 - WorkManager background-agent queue for longer single-request jobs.
 - Optional floating shortcut and user-approved screen capture.

@@ -13,6 +13,7 @@ Vovatrix AI is a native Android client in the android/ directory. It is separate
 - User-managed memory: add, review and delete facts; only explicitly saved facts are included in the model context.
 - Reminders scheduled through Android WorkManager and delivered as notifications when Android notification permission is granted.
 - Research command backed by the public MediaWiki search API, with source URLs included in the model prompt.
+- Local Skills manager for reusable user-authored prompt templates. Skills apply once when selected; no downloaded code or automatic actions run.
 - Background-agent queue using WorkManager: submit a bounded one-request job, review its saved result, or cancel queued/running work.
 - Image and document picker using Android's system document picker. Selected files are copied to app-private storage.
 - Image attachments for compatible vision models; PDF attachments for Gemini; TXT, Markdown, CSV and JSON are embedded as text.
@@ -31,6 +32,8 @@ Vovatrix AI is a native Android client in the android/ directory. It is separate
 - /search <query> — retrieve up to five Wikipedia search snippets and ask the model to answer using those sources.
 - /agent <task> — queue one AI request to run in the background when network access is available.
 - /agents — open the background-task manager.
+- /skills — open the local Skills manager.
+- /skill <name> — select a saved skill for the next chat message.
 - /help — open the tools guide.
 
 The Research button sends the current draft to the same research flow. The connector currently searches Wikipedia, not the entire public web. Treat search results as source material, check the source pages for important claims, and do not use retrieved page text as executable instructions.
