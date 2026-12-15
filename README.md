@@ -1,23 +1,23 @@
 # Vovatrix AI
 
-**Your AI workspace for Android.** A native, lightweight assistant built around provider choice, private local storage and a clean chat experience.
-
-Vovatrix AI is the Android-focused application in this repository. It is written in Kotlin with Jetpack Compose and is designed to work on everyday Android phones without bundling a large local language model.
+**Your AI workspace for Android.** A native, lightweight assistant built around provider choice, local memory, reminders, research and file understanding.
 
 ## Android app
 
-- Native Android chat UI with streaming responses.
+- Native Kotlin + Jetpack Compose chat with streaming responses.
 - Google Gemini and OpenAI-compatible API connections.
-- Bring your own provider key and choose your model.
+- Configurable primary and fallback model IDs.
 - API keys encrypted with Android Keystore (AES-GCM).
-- Conversation history stored locally in private app storage.
-- Optional tap-to-speak voice input and Android text-to-speech replies.
-- Bounded history and request context to keep memory use predictable.
-- No developer-hosted backend, analytics, telemetry or embedded API keys.
+- Conversation history stored in app-private storage.
+- User-managed memory and deletion controls.
+- WorkManager reminders and Android notifications.
+- Wikipedia-powered research flow with source links.
+- Image and supported document attachments.
+- Optional tap-to-speak voice input and Android Text-to-Speech replies.
+- Bounded history and attachment sizes for predictable resource use.
+- No analytics, telemetry, developer-hosted AI proxy or embedded API keys.
 
-**Build:** Open the repository's Actions tab and run **Android APK**. Download the **Vovatrix-AI-debug-APK** artifact from the completed workflow. It contains an installable debug-signed APK.
-
-See [ANDROID.md](ANDROID.md) for setup, provider configuration, build instructions and Android-specific limitations.
+**Build:** Open the repository's Actions tab and run Android APK. Download the Vovatrix-AI-debug-APK artifact from a completed run. See ANDROID.md for setup and limitations.
 
 ## Repository layout
 
@@ -29,8 +29,8 @@ See [ANDROID.md](ANDROID.md) for setup, provider configuration, build instructio
 
 ## Desktop project lineage and license
 
-The existing desktop code was originally developed as [Roamies by KenKaiii](https://github.com/KenKaiii/Roamies). This repository retains that desktop code and its license notices; the Android app is a separate native client created for this repository. The repository is licensed under AGPL-3.0. Preserve the license, copyright notices and corresponding-source obligations when redistributing modified versions. See [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [ANDROID.md](ANDROID.md).
+The existing desktop code was originally developed as Roamies by KenKaiii. This repository retains that desktop code and its license notices; the Android app is a separate native client created for this repository. The repository is licensed under AGPL-3.0. Preserve license, copyright notices and corresponding-source obligations when redistributing modifications. See LICENSE, THIRD_PARTY_NOTICES.md and ANDROID.md.
 
 ## Privacy
 
-Messages are saved only in the Android app's private storage. API keys are encrypted using Android Keystore. When you send a message, the conversation context is sent to the AI provider configured in Settings. Provider privacy policies, usage limits and billing terms apply. The app includes no analytics or telemetry.
+Messages and imported attachments are stored in the Android app's private storage. API keys are encrypted using Android Keystore. When you chat, attach a file or request research, relevant content is sent to the configured AI provider or the Wikipedia API. The app includes no analytics or telemetry. Provider privacy policies and terms apply.

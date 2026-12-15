@@ -11,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,10 +71,21 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.vovatrix.ai.data.AiSettings
 import com.vovatrix.ai.data.AssistantClient
+import com.vovatrix.ai.data.AttachmentStore
 import com.vovatrix.ai.data.ChatMessage
 import com.vovatrix.ai.data.ChatStorage
+import com.vovatrix.ai.data.LocalAttachment
+import com.vovatrix.ai.data.MemoryFact
+import com.vovatrix.ai.data.MemoryStore
+import com.vovatrix.ai.data.ReminderRecord
+import com.vovatrix.ai.data.ReminderStore
+import com.vovatrix.ai.data.ResearchClient
 import com.vovatrix.ai.data.SettingsStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
 
 private val AppBackground = Color(0xFF080B16)
@@ -112,13 +122,24 @@ private fun VovatrixApp() {
     val scope = rememberCoroutineScope()
     val settingsStore = remember { SettingsStore(context) }
     val chatStorage = remember { ChatStorage(context) }
+    val memoryStore = remember { MemoryStore(context) }
+    val reminderStore = remember { ReminderStore(context) }
+    val attachmentStore = remember { AttachmentStore(context) }
+
     var settings by remember { mutableStateOf(settingsStore.load()) }
     val messages = remember {
         mutableStateListOf<ChatMessage>().apply { addAll(chatStorage.load()) }
     }
+    var memoryFacts by remember { mutableStateOf(memoryStore.all()) }
+    var reminders by remember { mutableStateOf(reminderStore.all()) }
     var draft by remember { mutableStateOf("") }
+    var pendingAttachment by remember { mutableStateOf<LocalAttachment?>(null) }
     var sending by remember { mutableStateOf(false) }
+    var researching by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showMemory by remember { mutableStateOf(false) }
+    var showReminders by remember { mutableStateOf(false) }
+    var showTools by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
     var ttsReady by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -160,6 +181,33 @@ private fun VovatrixApp() {
         }
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notice = if (granted) {
+            "Notifications enabled. Your reminder was scheduled."
+        } else {
+            "Reminder saved, but Android notification permission is disabled."
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                notice = "Importing attachment…"
+                try {
+                    val imported = withContext(Dispatchers.IO) { attachmentStore.import(uri) }
+                    pendingAttachment = imported
+                    notice = "Attached " + imported.displayName
+                } catch (error: Exception) {
+                    notice = error.message ?: "Could not import that file."
+                }
+            }
+        }
+    }
+
     fun startVoiceInput() {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -174,26 +222,35 @@ private fun VovatrixApp() {
         }
     }
 
-    fun sendMessage() {
-        val prompt = draft.trim()
-        if (prompt.isEmpty() || sending) return
+    fun runAssistant(prompt: String, attachment: LocalAttachment? = null) {
+        if (prompt.isBlank() || sending) return
         if (settings.apiKey.isBlank()) {
             notice = "Connect an AI provider in Settings before sending a message."
             showSettings = true
             return
         }
-        draft = ""
+
         notice = ""
-        messages.add(ChatMessage(role = "user", text = prompt))
+        val userMessage = ChatMessage(
+            role = "user",
+            text = prompt,
+            attachmentPath = attachment?.path,
+            attachmentName = attachment?.displayName,
+            attachmentMimeType = attachment?.mimeType
+        )
+        messages.add(userMessage)
         val requestHistory = messages.toList().takeLast(40)
         val assistantPlaceholder = ChatMessage(role = "assistant", text = "")
         messages.add(assistantPlaceholder)
         sending = true
         chatStorage.save(messages)
+        val memoryContext = memoryStore.promptContext()
+        draft = ""
+        pendingAttachment = null
 
         scope.launch {
             try {
-                AssistantClient.stream(settings, requestHistory).collect { delta ->
+                AssistantClient.stream(settings, requestHistory, memoryContext).collect { delta ->
                     val index = messages.indexOfLast { it.id == assistantPlaceholder.id }
                     if (index >= 0) {
                         val previous = messages[index]
@@ -222,6 +279,114 @@ private fun VovatrixApp() {
         }
     }
 
+    fun searchAndAsk(question: String) {
+        if (question.isBlank() || researching || sending) return
+        researching = true
+        notice = "Searching encyclopedia sources…"
+        val attached = pendingAttachment
+        scope.launch {
+            try {
+                val sources = withContext(Dispatchers.IO) { ResearchClient.search(question) }
+                val prompt = question + "\n\n" + ResearchClient.toPrompt(sources)
+                val display = "Research: " + question + "\nRetrieved " + sources.size + " source(s)."
+                researching = false
+                notice = if (sources.isEmpty()) "No research sources found." else "Retrieved " + sources.size + " research sources."
+                runAssistant(display + "\n\n" + prompt, attached)
+            } catch (error: Exception) {
+                researching = false
+                notice = error.message ?: "Research request failed."
+            }
+        }
+    }
+
+    fun createReminder(title: String, minutes: Long) {
+        try {
+            val record = reminderStore.schedule(title, minutes)
+            reminders = reminderStore.all()
+            notice = "Reminder scheduled for " + DateFormat.getDateTimeInstance(
+                DateFormat.SHORT,
+                DateFormat.SHORT
+            ).format(Date(record.dueAt))
+            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } catch (error: Exception) {
+            notice = error.message ?: "Could not schedule reminder."
+        }
+    }
+
+    fun sendMessage() {
+        val prompt = draft.trim()
+        if (prompt.isEmpty() || sending || researching) return
+        val attachment = pendingAttachment
+
+        when {
+            prompt.startsWith("/remember ", ignoreCase = true) -> {
+                val fact = prompt.substringAfter(' ').trim()
+                try {
+                    val saved = memoryStore.add(fact)
+                    memoryFacts = memoryStore.all()
+                    messages.add(ChatMessage("user", prompt))
+                    messages.add(ChatMessage("assistant", "Saved to your Vovatrix memory: " + saved.text))
+                    chatStorage.save(messages)
+                    draft = ""
+                    notice = "Memory saved. You can review or delete it in Memory."
+                } catch (error: Exception) {
+                    notice = error.message ?: "Could not save memory."
+                }
+            }
+            prompt.equals("/memory", ignoreCase = true) -> {
+                memoryFacts = memoryStore.all()
+                showMemory = true
+                draft = ""
+            }
+            prompt.startsWith("/forget ", ignoreCase = true) -> {
+                val phrase = prompt.substringAfter(' ').trim()
+                val match = memoryStore.all().firstOrNull { it.text.contains(phrase, ignoreCase = true) }
+                if (phrase.isBlank() || match == null) {
+                    notice = "No matching memory was found. Open Memory to review saved facts."
+                } else {
+                    memoryStore.remove(match.id)
+                    memoryFacts = memoryStore.all()
+                    messages.add(ChatMessage("user", prompt))
+                    messages.add(ChatMessage("assistant", "Removed the matching saved memory."))
+                    chatStorage.save(messages)
+                    notice = "Matching memory deleted."
+                    draft = ""
+                }
+            }
+            prompt.startsWith("/remind ", ignoreCase = true) -> {
+                val match = Regex("^/remind\\s+(\\d+)\\s*(m|min|minutes|h|hours|d|days)?\\s+(.+)$", RegexOption.IGNORE_CASE)
+                    .find(prompt)
+                if (match == null) {
+                    notice = "Format: /remind 15m Take a break  (also supports h or d)."
+                } else {
+                    val amount = match.groupValues[1].toLongOrNull() ?: 0L
+                    val unit = match.groupValues[2].lowercase()
+                    val minutes = when (unit) {
+                        "h", "hours" -> amount * 60L
+                        "d", "days" -> amount * 1440L
+                        else -> amount
+                    }
+                    createReminder(match.groupValues[3], minutes)
+                    draft = ""
+                }
+            }
+            prompt.startsWith("/search ", ignoreCase = true) -> {
+                draft = ""
+                searchAndAsk(prompt.substringAfter(' ').trim())
+            }
+            prompt.equals("/help", ignoreCase = true) -> {
+                showTools = true
+                draft = ""
+            }
+            else -> runAssistant(prompt, attachment)
+        }
+    }
+
     LaunchedEffect(messages.size, messages.lastOrNull()?.text) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
     }
@@ -233,15 +398,65 @@ private fun VovatrixApp() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(AppBackground)
-                    .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 10.dp)
+                    .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 9.dp)
             ) {
                 if (notice.isNotBlank()) {
                     Text(
                         text = notice,
                         color = Sky,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 4.dp, bottom = 7.dp)
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
                     )
+                }
+                if (pendingAttachment != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(PanelBackground)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            pendingAttachment?.displayName.orEmpty(),
+                            color = Sky,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1
+                        )
+                        TextButton(onClick = { pendingAttachment = null }) {
+                            Text("Remove", color = Muted, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = { filePicker.launch(arrayOf("*/*")) }, enabled = !sending) {
+                        Text("Attach", color = Sky, fontSize = 11.sp)
+                    }
+                    TextButton(
+                        onClick = {
+                            val q = draft.trim()
+                            if (q.isNotBlank()) {
+                                draft = ""
+                                searchAndAsk(q)
+                            } else notice = "Enter a research question first."
+                        },
+                        enabled = !sending && !researching
+                    ) {
+                        Text(if (researching) "Searching…" else "Research", color = Violet, fontSize = 11.sp)
+                    }
+                    TextButton(onClick = { startVoiceInput() }, enabled = !sending) {
+                        Text("Voice", color = Sky, fontSize = 11.sp)
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showTools = true }) {
+                        Text("Tools", color = Muted, fontSize = 11.sp)
+                    }
                 }
                 Row(
                     modifier = Modifier
@@ -268,16 +483,13 @@ private fun VovatrixApp() {
                             cursorColor = Violet
                         )
                     )
-                    TextButton(onClick = { startVoiceInput() }) {
-                        Text("Voice", color = Sky, fontSize = 12.sp)
-                    }
                     Button(
                         onClick = { sendMessage() },
-                        enabled = !sending && draft.isNotBlank(),
+                        enabled = !sending && !researching && draft.isNotBlank(),
                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Violet)
                     ) {
-                        Text(if (sending) "…" else "Send", color = AppBackground, fontWeight = FontWeight.Bold)
+                        Text(if (sending || researching) "…" else "Send", color = AppBackground, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -291,40 +503,41 @@ private fun VovatrixApp() {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .background(Violet),
                     contentAlignment = Alignment.Center
                 ) {
                     Text("V", color = AppBackground, fontSize = 23.sp, fontWeight = FontWeight.Black)
                 }
-                Column(modifier = Modifier.padding(start = 11.dp)) {
-                    Text("VOVATRIX AI", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 2.sp)
+                Column(modifier = Modifier.padding(start = 9.dp).weight(1f)) {
+                    Text("VOVATRIX AI", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.7.sp)
                     Text(
                         text = if (settings.apiKey.isBlank()) "Connect a model to begin" else settings.model,
                         color = Muted,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         maxLines = 1
                     )
                 }
-                Spacer(modifier = Modifier.weight(1f))
-                TextButton(onClick = { showSettings = true }) {
-                    Text("Settings", color = Sky, fontSize = 12.sp)
+                TextButton(onClick = {
+                    memoryFacts = memoryStore.all()
+                    showMemory = true
+                }) {
+                    Text("Memory", color = Sky, fontSize = 11.sp)
                 }
-                TextButton(
-                    onClick = {
-                        messages.clear()
-                        chatStorage.save(messages)
-                        notice = "Conversation cleared."
-                    },
-                    enabled = messages.isNotEmpty()
-                ) {
-                    Text("Clear", color = Muted, fontSize = 12.sp)
+                TextButton(onClick = {
+                    reminders = reminderStore.all()
+                    showReminders = true
+                }) {
+                    Text("Tasks", color = Sky, fontSize = 11.sp)
+                }
+                TextButton(onClick = { showSettings = true }) {
+                    Text("Settings", color = Violet, fontSize = 11.sp)
                 }
             }
 
@@ -344,18 +557,19 @@ private fun VovatrixApp() {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (messages.isEmpty()) {
-                    item {
-                        WelcomePanel(
-                            onSuggestion = { draft = it }
-                        )
-                    }
+                    item { WelcomePanel(onSuggestion = { draft = it }, onHelp = { showTools = true }) }
                 }
                 items(messages, key = { it.id }) { message ->
                     MessageBubble(message)
                 }
-                if (sending) {
+                if (sending || researching) {
                     item {
-                        Text("Vovatrix is thinking…", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 5.dp))
+                        Text(
+                            if (researching) "Collecting research…" else "Vovatrix is thinking…",
+                            color = Muted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 5.dp)
+                        )
                     }
                 }
             }
@@ -378,6 +592,55 @@ private fun VovatrixApp() {
             }
         )
     }
+
+    if (showMemory) {
+        MemoryDialog(
+            facts = memoryFacts,
+            onDismiss = { showMemory = false },
+            onAdd = { fact ->
+                try {
+                    memoryStore.add(fact)
+                    memoryFacts = memoryStore.all()
+                    notice = "Memory saved."
+                } catch (error: Exception) {
+                    notice = error.message ?: "Could not save memory."
+                }
+            },
+            onDelete = { id ->
+                memoryStore.remove(id)
+                memoryFacts = memoryStore.all()
+                notice = "Memory deleted."
+            },
+            onClear = {
+                memoryStore.clear()
+                memoryFacts = emptyList()
+                notice = "All saved memory deleted."
+            }
+        )
+    }
+
+    if (showReminders) {
+        ReminderDialog(
+            reminders = reminders,
+            onDismiss = { showReminders = false },
+            onCreate = { title, delay -> createReminder(title, delay) },
+            onCancel = { id ->
+                reminderStore.cancel(id)
+                reminders = reminderStore.all()
+                notice = "Reminder cancelled."
+            }
+        )
+    }
+
+    if (showTools) {
+        ToolsDialog(
+            onDismiss = { showTools = false },
+            onCommand = { command ->
+                showTools = false
+                draft = command
+            }
+        )
+    }
 }
 
 private fun speechIntent(): Intent =
@@ -388,11 +651,11 @@ private fun speechIntent(): Intent =
     }
 
 @Composable
-private fun WelcomePanel(onSuggestion: (String) -> Unit) {
+private fun WelcomePanel(onSuggestion: (String) -> Unit, onHelp: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 54.dp, bottom = 32.dp),
+            .padding(top = 46.dp, bottom = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
@@ -413,7 +676,7 @@ private fun WelcomePanel(onSuggestion: (String) -> Unit) {
             textAlign = TextAlign.Center
         )
         Text(
-            "Connect Gemini or an OpenAI-compatible provider in Settings. Your API key stays encrypted on this device.",
+            "Connect a provider, attach a file, research a question, save memories or schedule reminders.",
             modifier = Modifier.padding(top = 9.dp, start = 20.dp, end = 20.dp),
             color = Muted,
             fontSize = 13.sp,
@@ -423,8 +686,8 @@ private fun WelcomePanel(onSuggestion: (String) -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(top = 25.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Text("TRY ASKING", color = Sky, fontSize = 10.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
             listOf(
@@ -438,10 +701,13 @@ private fun WelcomePanel(onSuggestion: (String) -> Unit) {
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(15.dp))
                         .background(PanelBackground),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
                 ) {
                     Text(prompt, color = Color.White, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Start)
                 }
+            }
+            TextButton(onClick = onHelp) {
+                Text("View assistant commands and tools", color = Violet)
             }
         }
     }
@@ -468,6 +734,14 @@ private fun MessageBubble(message: ChatMessage) {
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.5.sp
             )
+            if (!message.attachmentName.isNullOrBlank()) {
+                Text(
+                    "Attachment: " + message.attachmentName,
+                    modifier = Modifier.padding(top = 7.dp),
+                    color = Sky,
+                    fontSize = 11.sp
+                )
+            }
             if (message.text.isNotBlank()) {
                 SelectionContainer {
                     Text(
@@ -495,21 +769,20 @@ private fun SettingsDialog(
     var model by remember { mutableStateOf(current.model) }
     var baseUrl by remember { mutableStateOf(current.baseUrl) }
     var apiKey by remember { mutableStateOf(current.apiKey) }
+    var fallbackModel by remember { mutableStateOf(current.fallbackModel) }
     var speakReplies by remember { mutableStateOf(current.speakReplies) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PanelBackground,
-        title = {
-            Text("AI connection", color = Color.White, fontWeight = FontWeight.Bold)
-        },
+        title = { Text("AI connection", color = Color.White, fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 520.dp)
+                    .heightIn(max = 560.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
                 Text("PROVIDER", color = Sky, fontSize = 10.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -538,14 +811,21 @@ private fun SettingsDialog(
                     value = model,
                     onValueChange = { model = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Model ID") },
+                    label = { Text("Primary model ID") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fallbackModel,
+                    onValueChange = { fallbackModel = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Fallback model ID (optional)") },
                     singleLine = true
                 )
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("API base URL") },
+                    label = { Text("HTTPS API base URL") },
                     singleLine = true
                 )
                 OutlinedTextField(
@@ -559,18 +839,15 @@ private fun SettingsDialog(
                 )
                 Text(
                     if (provider == "gemini") {
-                        "Create a Gemini API key in Google AI Studio. The selected model must be enabled for your key."
+                        "Use your own Google AI Studio key. Images and PDFs can be sent to supported Gemini models."
                     } else {
-                        "Use an OpenAI-compatible endpoint, for example OpenAI, OpenRouter, Groq, DeepSeek or your own HTTPS server."
+                        "Use an OpenAI-compatible HTTPS endpoint. Image attachments require a vision-capable model; PDF is not supported in this client for this provider."
                     },
                     color = Muted,
                     fontSize = 11.sp,
                     lineHeight = 16.sp
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Speak replies", color = Color.White, fontSize = 13.sp)
                         Text("Uses Android text-to-speech", color = Muted, fontSize = 10.sp)
@@ -578,7 +855,7 @@ private fun SettingsDialog(
                     Switch(checked = speakReplies, onCheckedChange = { speakReplies = it })
                 }
                 Text(
-                    "Keys are encrypted with Android Keystore. Messages are stored in this app's private storage and sent to the provider you configure.",
+                    "API keys are encrypted with Android Keystore. Messages and selected attachments are sent to the provider you configure. Provider usage may have limits or costs.",
                     color = Muted,
                     fontSize = 10.sp,
                     lineHeight = 15.sp
@@ -594,7 +871,8 @@ private fun SettingsDialog(
                             model = model.trim(),
                             baseUrl = baseUrl.trim(),
                             apiKey = apiKey.trim(),
-                            speakReplies = speakReplies
+                            speakReplies = speakReplies,
+                            fallbackModel = fallbackModel.trim()
                         )
                     )
                 }
@@ -606,6 +884,203 @@ private fun SettingsDialog(
             TextButton(onClick = onDismiss) {
                 Text("Cancel", color = Muted)
             }
+        }
+    )
+}
+
+@Composable
+private fun MemoryDialog(
+    facts: List<MemoryFact>,
+    onDismiss: () -> Unit,
+    onAdd: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    var text by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelBackground,
+        title = { Text("Your saved memory", color = Color.White, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Only facts you explicitly save are used as context. Avoid passwords, financial details or other sensitive information.",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Add a memory") },
+                    placeholder = { Text("Example: I prefer step-by-step explanations") }
+                )
+                Button(
+                    onClick = {
+                        onAdd(text)
+                        text = ""
+                    },
+                    enabled = text.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                ) {
+                    Text("Save memory", color = AppBackground)
+                }
+                if (facts.isEmpty()) {
+                    Text("No saved memories.", color = Muted, fontSize = 12.sp)
+                }
+                facts.forEach { fact ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0C1322))
+                            .padding(start = 10.dp, end = 3.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(fact.text, modifier = Modifier.weight(1f), color = Color.White, fontSize = 12.sp)
+                        TextButton(onClick = { onDelete(fact.id) }) {
+                            Text("Delete", color = Sky, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done", color = Sky) }
+        },
+        dismissButton = {
+            if (facts.isNotEmpty()) TextButton(onClick = onClear) { Text("Clear all", color = Muted) }
+        }
+    )
+}
+
+@Composable
+private fun ReminderDialog(
+    reminders: List<ReminderRecord>,
+    onDismiss: () -> Unit,
+    onCreate: (String, Long) -> Unit,
+    onCancel: (String) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var minutes by remember { mutableStateOf("15") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelBackground,
+        title = { Text("Reminders and tasks", color = Color.White, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Text("Create a notification reminder. Android may delay background work to protect battery.", color = Muted, fontSize = 11.sp)
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Reminder") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = minutes,
+                    onValueChange = { minutes = it.filter(Char::isDigit).take(5) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Minutes from now (1–10080)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+                Button(
+                    onClick = {
+                        val amount = minutes.toLongOrNull()
+                        if (amount != null && amount in 1L..10080L && title.isNotBlank()) {
+                            onCreate(title.trim(), amount)
+                            title = ""
+                        }
+                    },
+                    enabled = title.isNotBlank() && (minutes.toLongOrNull() ?: 0L) in 1L..10080L,
+                    colors = ButtonDefaults.buttonColors(containerColor = Violet)
+                ) {
+                    Text("Schedule reminder", color = AppBackground)
+                }
+                Text("UPCOMING", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                if (reminders.isEmpty()) {
+                    Text("No pending reminders.", color = Muted, fontSize = 12.sp)
+                }
+                reminders.forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0C1322))
+                            .padding(start = 10.dp, end = 3.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(item.title, color = Color.White, fontSize = 12.sp)
+                            Text(
+                                DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(item.dueAt)),
+                                color = Muted,
+                                fontSize = 10.sp
+                            )
+                        }
+                        TextButton(onClick = { onCancel(item.id) }) {
+                            Text("Cancel", color = Sky, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done", color = Sky) }
+        }
+    )
+}
+
+@Composable
+private fun ToolsDialog(onDismiss: () -> Unit, onCommand: (String) -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PanelBackground,
+        title = { Text("Vovatrix tools", color = Color.White, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Use these explicit commands in chat:", color = Muted, fontSize = 12.sp)
+                listOf(
+                    "/remember I prefer step-by-step explanations",
+                    "/forget step-by-step",
+                    "/remind 15m Review my notes",
+                    "/search renewable energy"
+                ).forEach { command ->
+                    TextButton(
+                        onClick = { onCommand(command) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0C1322)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(command, color = Sky, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Start, fontSize = 11.sp)
+                    }
+                }
+                Text(
+                    "Research currently searches Wikipedia's public API. It is not a general-purpose web crawler. Memory is user-managed, and reminders use Android WorkManager.",
+                    color = Muted,
+                    fontSize = 10.sp,
+                    lineHeight = 15.sp
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close", color = Sky) }
         }
     )
 }

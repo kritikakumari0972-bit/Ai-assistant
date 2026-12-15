@@ -18,7 +18,10 @@ data class ChatMessage(
     val role: String,
     val text: String,
     val timestamp: Long = System.currentTimeMillis(),
-    val id: String = java.util.UUID.randomUUID().toString()
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val attachmentPath: String? = null,
+    val attachmentName: String? = null,
+    val attachmentMimeType: String? = null
 )
 
 data class AiSettings(
@@ -26,7 +29,8 @@ data class AiSettings(
     val model: String = "gemini-2.5-flash",
     val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
     val apiKey: String = "",
-    val speakReplies: Boolean = false
+    val speakReplies: Boolean = false,
+    val fallbackModel: String = ""
 )
 
 class SettingsStore(context: Context) {
@@ -46,7 +50,8 @@ class SettingsStore(context: Context) {
             model = prefs.getString("model", fallbackModel) ?: fallbackModel,
             baseUrl = prefs.getString("base_url", fallbackUrl) ?: fallbackUrl,
             apiKey = keyVault.read(),
-            speakReplies = prefs.getBoolean("speak_replies", false)
+            speakReplies = prefs.getBoolean("speak_replies", false),
+            fallbackModel = prefs.getString("fallback_model", "") ?: ""
         )
     }
 
@@ -57,6 +62,7 @@ class SettingsStore(context: Context) {
             .putString("model", settings.model)
             .putString("base_url", settings.baseUrl)
             .putBoolean("speak_replies", settings.speakReplies)
+            .putString("fallback_model", settings.fallbackModel)
             .apply()
     }
 }
@@ -92,7 +98,6 @@ private class ApiKeyVault(context: Context) {
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
             String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8)
         } catch (_: Exception) {
-            // A restored backup or invalidated Keystore entry must not silently expose or reuse a bad key.
             prefs.edit().remove("api_key_v1").apply()
             ""
         }
@@ -134,7 +139,8 @@ class ChatStorage(context: Context) {
                     val item = array.optJSONObject(index) ?: continue
                     val role = item.optString("role")
                     val text = item.optString("text")
-                    if ((role == "user" || role == "assistant") && text.isNotBlank()) {
+                    val attachmentPath = item.optString("attachmentPath").ifBlank { null }
+                    if ((role == "user" || role == "assistant") && (text.isNotBlank() || attachmentPath != null)) {
                         add(
                             ChatMessage(
                                 role = role,
@@ -142,7 +148,10 @@ class ChatStorage(context: Context) {
                                 timestamp = item.optLong("timestamp", System.currentTimeMillis()),
                                 id = item.optString("id").ifBlank {
                                     java.util.UUID.randomUUID().toString()
-                                }
+                                },
+                                attachmentPath = attachmentPath,
+                                attachmentName = item.optString("attachmentName").ifBlank { null },
+                                attachmentMimeType = item.optString("attachmentMimeType").ifBlank { null }
                             )
                         )
                     }
@@ -162,6 +171,9 @@ class ChatStorage(context: Context) {
                     .put("text", message.text.take(MAX_MESSAGE_CHARS))
                     .put("timestamp", message.timestamp)
                     .put("id", message.id)
+                    .put("attachmentPath", message.attachmentPath)
+                    .put("attachmentName", message.attachmentName)
+                    .put("attachmentMimeType", message.attachmentMimeType)
             )
         }
         val temporary = File(file.parentFile, file.name + ".tmp")
