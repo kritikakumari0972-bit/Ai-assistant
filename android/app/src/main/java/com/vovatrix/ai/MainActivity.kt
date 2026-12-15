@@ -1,9 +1,17 @@
 package com.vovatrix.ai
 
 import android.Manifest
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings as AndroidSettings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
@@ -84,6 +92,7 @@ import com.vovatrix.ai.data.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,6 +106,40 @@ private val Sky = Color(0xFF67D7F5)
 private val Muted = Color(0xFF9BA8C3)
 
 class MainActivity : ComponentActivity() {
+    val capturedScreenPath = mutableStateOf<String?>(null)
+    val screenCaptureError = mutableStateOf<String?>(null)
+    private var captureReceiver: BroadcastReceiver? = null
+
+    override fun onStart() {
+        super.onStart()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    ScreenCaptureService.ACTION_CAPTURE_READY -> {
+                        capturedScreenPath.value = intent.getStringExtra(ScreenCaptureService.EXTRA_PATH)
+                    }
+                    ScreenCaptureService.ACTION_CAPTURE_FAILED -> {
+                        screenCaptureError.value = intent.getStringExtra(ScreenCaptureService.EXTRA_ERROR)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(ScreenCaptureService.ACTION_CAPTURE_READY)
+            addAction(ScreenCaptureService.ACTION_CAPTURE_FAILED)
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        captureReceiver = receiver
+    }
+
+    override fun onStop() {
+        captureReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) {}
+        }
+        captureReceiver = null
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = android.graphics.Color.rgb(8, 11, 22)
@@ -188,6 +231,29 @@ private fun VovatrixApp() {
             "Notifications enabled. Your reminder was scheduled."
         } else {
             "Reminder saved, but Android notification permission is disabled."
+        }
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val serviceIntent = Intent(context, ScreenCaptureService::class.java)
+                .putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.resultCode)
+                .putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(context, serviceIntent)
+                } else {
+                    context.startService(serviceIntent)
+                }
+                notice = "Screen capture is starting. Review the image before sending it."
+            } catch (error: Exception) {
+                notice = error.message ?: "Could not start screen capture."
+            }
+        } else {
+            notice = "Screen capture was cancelled."
         }
     }
 
@@ -299,6 +365,48 @@ private fun VovatrixApp() {
         }
     }
 
+    fun startScreenCapture() {
+        try {
+            val manager = context.getSystemService(MediaProjectionManager::class.java)
+            screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+        } catch (error: Exception) {
+            notice = error.message ?: "Screen capture is not available on this device."
+        }
+    }
+
+    fun startFloatingCompanion() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !AndroidSettings.canDrawOverlays(context)) {
+            try {
+                context.startActivity(
+                    Intent(
+                        AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + context.packageName)
+                    )
+                )
+                notice = "Grant Vovatrix display-over-other-apps permission, return here, then start it again."
+            } catch (error: Exception) {
+                notice = error.message ?: "Could not open overlay permission settings."
+            }
+            return
+        }
+        try {
+            val serviceIntent = Intent(context, FloatingCompanionService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(context, serviceIntent)
+            } else {
+                context.startService(serviceIntent)
+            }
+            notice = "Floating companion started. Stop it from Tools or its notification."
+        } catch (error: Exception) {
+            notice = error.message ?: "Could not start the floating companion."
+        }
+    }
+
+    fun stopFloatingCompanion() {
+        context.stopService(Intent(context, FloatingCompanionService::class.java))
+        notice = "Floating companion stopped."
+    }
+
     fun createReminder(title: String, minutes: Long) {
         try {
             val record = reminderStore.schedule(title, minutes)
@@ -384,6 +492,33 @@ private fun VovatrixApp() {
                 draft = ""
             }
             else -> runAssistant(prompt, attachment)
+        }
+    }
+
+    val hostActivity = context as? MainActivity
+    val capturedPath = hostActivity?.capturedScreenPath?.value
+    val captureError = hostActivity?.screenCaptureError?.value
+    LaunchedEffect(capturedPath) {
+        if (!capturedPath.isNullOrBlank()) {
+            val file = File(capturedPath)
+            if (file.isFile && file.length() > 0L) {
+                pendingAttachment = LocalAttachment(
+                    displayName = "Screen capture",
+                    mimeType = "image/jpeg",
+                    path = file.absolutePath,
+                    sizeBytes = file.length()
+                )
+                notice = "Screen image ready. Review it as an attachment before sending."
+            } else {
+                notice = "Screen image could not be loaded."
+            }
+            hostActivity?.capturedScreenPath?.value = null
+        }
+    }
+    LaunchedEffect(captureError) {
+        if (!captureError.isNullOrBlank()) {
+            notice = captureError
+            hostActivity?.screenCaptureError?.value = null
         }
     }
 
@@ -638,7 +773,10 @@ private fun VovatrixApp() {
             onCommand = { command ->
                 showTools = false
                 draft = command
-            }
+            },
+            onStartCompanion = { startFloatingCompanion() },
+            onStopCompanion = { stopFloatingCompanion() },
+            onCaptureScreen = { startScreenCapture() }
         )
     }
 }
@@ -1046,7 +1184,13 @@ private fun ReminderDialog(
 }
 
 @Composable
-private fun ToolsDialog(onDismiss: () -> Unit, onCommand: (String) -> Unit) {
+private fun ToolsDialog(
+    onDismiss: () -> Unit,
+    onCommand: (String) -> Unit,
+    onStartCompanion: () -> Unit,
+    onStopCompanion: () -> Unit,
+    onCaptureScreen: () -> Unit
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PanelBackground,
@@ -1071,8 +1215,19 @@ private fun ToolsDialog(onDismiss: () -> Unit, onCommand: (String) -> Unit) {
                         Text(command, color = Sky, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Start, fontSize = 11.sp)
                     }
                 }
+                Text("ANDROID COMPANION", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onStartCompanion) {
+                    Text("Start floating Vovatrix button", color = Sky)
+                }
+                TextButton(onClick = onStopCompanion) {
+                    Text("Stop floating button", color = Muted)
+                }
+                Text("SCREEN UNDERSTANDING", color = Sky, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onCaptureScreen) {
+                    Text("Capture screen (Android will ask permission)", color = Sky)
+                }
                 Text(
-                    "Research currently searches Wikipedia's public API. It is not a general-purpose web crawler. Memory is user-managed, and reminders use Android WorkManager.",
+                    "A screen image is saved locally as a pending attachment. Nothing is sent until you press Send. Android requires a fresh user-consent session for each capture. Research currently searches Wikipedia's public API; it is not a general-purpose web crawler. Memory is user-managed and reminders use Android WorkManager.",
                     color = Muted,
                     fontSize = 10.sp,
                     lineHeight = 15.sp

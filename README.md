@@ -14,6 +14,7 @@
 - Wikipedia-powered research flow with source links.
 - Image and supported document attachments.
 - Optional tap-to-speak voice input and Android Text-to-Speech replies.
+- User-enabled floating launcher companion and one-shot, user-approved screen capture.
 - Bounded history and attachment sizes for predictable resource use.
 - No analytics, telemetry, developer-hosted AI proxy or embedded API keys.
 

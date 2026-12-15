@@ -17,6 +17,8 @@ Vovatrix AI is a native Android client in the android/ directory. It is separate
 - Image attachments for compatible vision models; PDF attachments for Gemini; TXT, Markdown, CSV and JSON are embedded as text.
 - Optional speech input through Android's speech-recognition activity.
 - Optional spoken replies through Android Text-to-Speech.
+- Optional draggable floating companion shortcut, enabled only after the user grants display-over-other-apps permission.
+- One-shot screen capture through Android MediaProjection. Android displays its own capture-consent prompt for every session; the image remains a local pending attachment until the user sends it.
 - No analytics, telemetry, embedded API credentials or background microphone use.
 
 ## Chat commands
@@ -68,7 +70,7 @@ Provider usage may have limits or costs. A provider's own privacy policy and ter
 
 This is a native Android client, not a repackaged desktop binary. The original desktop cursor overlay, global keyboard shortcuts, desktop tray integration, Windows UI Automation, macOS accessibility helpers, Linux desktop helpers, arbitrary shell execution, autonomous cross-app clicking and the bundled desktop speech model are not part of this Android build.
 
-The current Android version does not run an always-listening wake word and does not silently capture the screen. Voice input starts only after the user taps Voice and grants microphone permission. Screen understanding, an optional floating companion, external MCP integrations, background agents and richer model tool-calling remain separate Android development tasks; they must use explicit permissions, clear user controls and bounded actions.
+The current Android version does not run an always-listening wake word or silently capture the screen. Voice input starts only after the user taps Voice and grants microphone permission. Screen capture uses MediaProjection and requires a fresh consent session each time on Android 14 and later. A captured image is only saved as an app-private pending attachment; it is not sent until the user presses Send. The floating companion is a draggable launcher shortcut, not a screen reader or cross-app automation service. Android restricts these permissions and service types; distribution through app stores may require additional declarations and review. External MCP integrations, background agents and richer model tool-calling remain separate Android development tasks; they must use explicit permissions, clear user controls and bounded actions.
 
 ## Source and license
 
